@@ -1,0 +1,48 @@
+name: Concierge CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Supply chain, typecheck, lint and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install from the pinned lockfile
+        run: npm ci --ignore-scripts
+
+      - name: Audit (fails on high or critical)
+        run: npm audit --audit-level=high
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Security, PHI and grounding tests
+        run: npm test
+
+      - name: Route tests (node:test)
+        run: node --test test/*.test.mjs
+
+      - name: Build the widget
+        run: npm run build

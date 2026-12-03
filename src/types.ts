@@ -2,6 +2,9 @@ export interface UnderwritingState {
   consented: boolean
   tcpa_consent_granted: boolean
   consent_timestamp: string
+  // RATC-003: set only when the applicant has explicitly confirmed that a
+  // licensed professional may review the preliminary summary.
+  reviewConfirmed: boolean
   fullName: string
   email: string
   cellPhone: string
@@ -26,6 +29,7 @@ export const initialUnderwritingState: UnderwritingState = {
   consented: false,
   tcpa_consent_granted: false,
   consent_timestamp: '',
+  reviewConfirmed: false,
   fullName: '',
   email: '',
   cellPhone: '',

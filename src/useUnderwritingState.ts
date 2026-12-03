@@ -192,5 +192,13 @@ export function useUnderwritingState() {
     if (key) setSkippedFields((current) => new Set(current).add(key))
   }, [pendingFields])
 
-  return { state, updateFromMessage, requestConsent, grantTcpaConsent, missingFields, skipCurrent }
+  // RATC-003: the applicant must explicitly confirm that a licensed professional
+  // may review the summary before it can be submitted (the server enforces it too).
+  const confirmReview = useCallback(() => {
+    const next = { ...latest.current, reviewConfirmed: true }
+    latest.current = next
+    setState(next)
+  }, [])
+
+  return { state, updateFromMessage, requestConsent, grantTcpaConsent, confirmReview, missingFields, skipCurrent }
 }

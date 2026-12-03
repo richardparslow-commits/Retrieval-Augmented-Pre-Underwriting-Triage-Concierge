@@ -1,7 +1,23 @@
 import { readBoundedJson } from './readBoundedJson.ts'
+import {
+  IDEMPOTENCY_HEADER,
+  checkIngestBearer,
+  getEnv,
+  guardEdge,
+  intakeLocked,
+  json,
+  leadIdempotency,
+  leadRateLimiter,
+  payloadDigest,
+  positiveInt,
+  withSecurityHeaders,
+} from './security.ts'
 
 export interface LeadPayload {
   consented: true
+  // RATC-003: a lead may only reach the CRM after the applicant has explicitly
+  // confirmed that a licensed professional may review the summary.
+  reviewConfirmed: true
   tcpa_consent_granted: boolean
   consent_timestamp: string
   fullName: string
@@ -60,25 +76,54 @@ function isLeadPayload(value: unknown): value is LeadPayload {
 }
 
 export async function handleWebhookRequest(request: Request): Promise<Response> {
-  if (request.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405 })
+  const env = getEnv()
+  // RATC-001/004/008: preflight, Origin allowlist, session token and rate limit
+  // run before any validation and before the CRM is contacted.
+  const { cors, reject } = guardEdge(request, {
+    scope: 'lead',
+    limiter: leadRateLimiter,
+    max: positiveInt(env.RATE_LIMIT_LEAD_MAX, 10),
+    windowMs: positiveInt(env.RATE_LIMIT_LEAD_WINDOW_MS, 60_000),
+  }, env)
+  if (reject) return reject
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405, cors)
+
+  // RATC-003: fail closed. Nothing is read, validated, or forwarded while intake
+  // is locked, which is the default unless INTAKE_LOCKED is explicitly "false".
+  if (intakeLocked(env)) return json({ error: 'Intake is currently closed' }, 403, cors)
+
+  // Optional inbound service credential for server-to-server ingest.
+  const bearerReject = checkIngestBearer(request, env, cors)
+  if (bearerReject) return bearerReject
 
   const parsed = await readBoundedJson(request, 16_384)
-  if (!parsed.ok) return parsed.response
+  if (!parsed.ok) return withSecurityHeaders(parsed.response, cors)
   const payload = parsed.value
-  if (!isLeadPayload(payload)) return Response.json({ error: 'Valid consent and contact information are required' }, { status: 400 })
 
-  const env = (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
+  const reviewConfirmed = typeof payload === 'object' && payload !== null && 'reviewConfirmed' in payload && payload.reviewConfirmed === true
+  if (!reviewConfirmed) return json({ error: 'Explicit professional-review confirmation is required' }, 403, cors)
+  if (!isLeadPayload(payload)) return json({ error: 'Valid consent and contact information are required' }, 400, cors)
+
   const webhookUrl = env.CRM_WEBHOOK_URL
   const secret = env.CRM_WEBHOOK_SECRET
-  if (!webhookUrl || !secret) return Response.json({ error: 'CRM integration is not configured' }, { status: 503 })
+  if (!webhookUrl || !secret) return json({ error: 'CRM integration is not configured' }, 503, cors)
 
   let destination: URL
   try {
     destination = new URL(webhookUrl)
   } catch {
-    return Response.json({ error: 'CRM integration is not configured' }, { status: 503 })
+    return json({ error: 'CRM integration is not configured' }, 503, cors)
   }
-  if (destination.protocol !== 'https:') return Response.json({ error: 'CRM integration must use HTTPS' }, { status: 503 })
+  if (destination.protocol !== 'https:') return json({ error: 'CRM integration must use HTTPS' }, 503, cors)
+
+  // Replay control: the same Idempotency-Key + body is answered from the first
+  // result instead of writing to the CRM twice.
+  const idempotencyKey = request.headers.get(IDEMPOTENCY_HEADER)
+  if (idempotencyKey) {
+    const outcome = leadIdempotency.claim(idempotencyKey.slice(0, 128), payloadDigest(payload))
+    if (outcome === 'replay') return json({ ok: true, replay: true }, 200, cors)
+    if (outcome === 'conflict') return json({ error: 'Idempotency-Key was already used for a different lead' }, 409, cors)
+  }
 
   try {
     const result = await fetch(destination, {
@@ -111,9 +156,13 @@ export async function handleWebhookRequest(request: Request): Promise<Response> 
       redirect: 'error',
       signal: AbortSignal.timeout(20_000),
     })
-    if (!result.ok) return Response.json({ error: 'CRM handoff failed' }, { status: 502 })
-    return Response.json({ ok: true })
+    if (!result.ok) {
+      if (idempotencyKey) leadIdempotency.release(idempotencyKey.slice(0, 128))
+      return json({ error: 'CRM handoff failed' }, 502, cors)
+    }
+    return json({ ok: true }, 200, cors)
   } catch {
-    return Response.json({ error: 'CRM handoff failed' }, { status: 502 })
+    if (idempotencyKey) leadIdempotency.release(idempotencyKey.slice(0, 128))
+    return json({ error: 'CRM handoff failed' }, 502, cors)
   }
 }

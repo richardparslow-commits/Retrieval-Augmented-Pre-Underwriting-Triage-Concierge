@@ -1,6 +1,6 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowUp, CalendarDays, LoaderCircle, MessageCircle, ShieldCheck, X } from 'lucide-react'
-import { getConciergeReply, isAccuracyBoundary, isBindingQuoteRequest, sendLeadToProfessional, type ChatMessage } from './ChatAPI'
+import { getConciergeReply, IntakeClosedError, isAccuracyBoundary, isBindingQuoteRequest, loadConciergeSession, sendLeadToProfessional, type ChatMessage } from './ChatAPI'
 import { noopTracker, type AnalyticsTracker } from './analytics'
 import { type UnderwritingState } from './types'
 import { TCPA_DISCLOSURE, containsPhone, expressesUncertainty, firstName, isCorrection, isSmallTalk, isTcpaAgreement, useUnderwritingState } from './useUnderwritingState'
@@ -10,6 +10,10 @@ interface DisplayMessage extends ChatMessage {
 }
 
 const schedulingUrl = import.meta.env.VITE_SCHEDULING_URL || 'https://calendly.com/'
+
+// RATC-003: build-time intake lock. It stays locked unless this bundle was built
+// with VITE_INTAKE_LOCKED="false", mirroring the server's INTAKE_LOCKED gate.
+const buildTimeIntakeLocked = import.meta.env.VITE_INTAKE_LOCKED !== 'false'
 
 // Match a person's typing rhythm: a brief, slightly varied pause before replying.
 function pause(): Promise<void> {
@@ -35,12 +39,24 @@ export function ChatWidget({ trackEvent = noopTracker }: ChatWidgetProps) {
   const [sent, setSent] = useState(false)
   const handoffLocked = useRef(false)
   const [handoff, setHandoff] = useState('')
+  const [reviewPending, setReviewPending] = useState(false)
+  // RATC-003: locked until GET /api/session reports otherwise, so a widget that
+  // cannot reach the session endpoint never offers a PHI handoff.
+  const [serverIntakeLocked, setServerIntakeLocked] = useState(true)
+  const intakeLocked = buildTimeIntakeLocked || serverIntakeLocked
   const [messages, setMessages] = useState<DisplayMessage[]>([{
     id: 0,
     role: 'assistant',
     content: 'Hi there! To get started, what is your name?',
   }])
-  const { state, updateFromMessage, requestConsent, grantTcpaConsent, missingFields, skipCurrent } = useUnderwritingState()
+  const { state, updateFromMessage, requestConsent, grantTcpaConsent, confirmReview, missingFields, skipCurrent } = useUnderwritingState()
+  useEffect(() => {
+    let active = true
+    loadConciergeSession()
+      .then((session) => { if (active) setServerIntakeLocked(session.intakeLocked) })
+      .catch(() => { if (active) setServerIntakeLocked(true) })
+    return () => { active = false }
+  }, [])
   const scrollRef = useRef<HTMLDivElement>(null)
   const nextId = useRef(1)
   const tcpaPending = useRef(false)
@@ -160,6 +176,12 @@ export function ChatWidget({ trackEvent = noopTracker }: ChatWidgetProps) {
       return
     }
     if (!state.consented && /\b(quote|apply|coverage amount|talk to an agent|pre[- ]underwrit)\b/i.test(text)) {
+      if (intakeLocked) {
+        // RATC-003 fail-closed: while intake is locked no personal information
+        // is requested, so nothing can be collected — let alone forwarded.
+        await say('Intake is currently closed, so I will not collect personal information. I can still explain Term, Whole Life, and IUL in plain language, and you can schedule a conversation with a licensed professional.')
+        return
+      }
       requestConsent()
       await say('I can collect preliminary information to help a licensed professional prepare, including health details. It is optional and does not create an application or determine eligibility. May I gather that information?')
       return
@@ -213,22 +235,37 @@ export function ChatWidget({ trackEvent = noopTracker }: ChatWidgetProps) {
     }
   }
 
-  async function sendToProfessional() {
+  // RATC-003: nothing leaves the browser until the applicant has explicitly
+  // confirmed that a licensed professional may review the summary, and never at
+  // all while intake is locked.
+  async function sendToProfessional(reviewConfirmed: boolean) {
     if (handoffLocked.current) return
+    if (intakeLocked) {
+      setHandoff('Intake is currently closed, so your summary will not be sent. You can still schedule a conversation with a licensed professional.')
+      return
+    }
+    if (!reviewConfirmed) {
+      setReviewPending(true)
+      setHandoff('Please confirm that a licensed professional may review this preliminary summary before it is sent.')
+      return
+    }
     if (!state.email.trim() && !state.cellPhone.trim()) {
       setHandoff('Please share an email address or cell phone before sending your summary.')
       return
     }
+    // Single-flight guard: one submission in flight, never a duplicate handoff.
     handoffLocked.current = true
     setHandoff('')
     setSending(true)
     try {
-      await sendLeadToProfessional(state)
+      await sendLeadToProfessional({ ...state, reviewConfirmed: true })
       setSent(true)
       setHandoff('Your preliminary summary was securely sent. Please schedule a conversation with a licensed professional below.')
-    } catch {
+    } catch (error) {
       handoffLocked.current = false
-      setHandoff('We could not confirm that your summary was sent. You can try again or schedule a conversation with a licensed professional.')
+      setHandoff(error instanceof IntakeClosedError
+        ? 'Intake is currently closed, so your summary was not sent. You can still schedule a conversation with a licensed professional.'
+        : 'We could not confirm that your summary was sent. You can try again or schedule a conversation with a licensed professional.')
       return
     } finally {
       setSending(false)
@@ -312,11 +349,31 @@ export function ChatWidget({ trackEvent = noopTracker }: ChatWidgetProps) {
                 <p className="m-0 text-[13px] leading-[1.5]">This is not an application, quote, or eligibility decision. A licensed professional can review your information.</p>
                 <button
                   className="cursor-pointer rounded-lg border-0 bg-brand-primary px-3 py-2.5 text-white transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5 hover:shadow-[0_10px_24px_#18211655]"
-                  onClick={sendToProfessional}
-                  disabled={sending || sent}
+                  onClick={() => void sendToProfessional(state.reviewConfirmed)}
+                  disabled={sending || sent || intakeLocked}
                 >
                   {sent ? 'Summary sent' : sending ? 'Sending…' : 'Send summary securely'}
                 </button>
+                {reviewPending && (
+                  <div className="flex flex-col gap-2">
+                    <p role="status" className="m-0 text-[13px] leading-[1.5]">Please confirm that a licensed professional may review this preliminary summary. Confirming does not create an application.</p>
+                    <button
+                      className="cursor-pointer rounded-lg border-0 bg-brand-primary px-3 py-2.5 text-white"
+                      onClick={() => { confirmReview(); setReviewPending(false); void sendToProfessional(true) }}
+                      disabled={sending || sent || intakeLocked}
+                    >
+                      {sending ? 'Sending…' : 'Confirm and send securely'}
+                    </button>
+                    <button
+                      type="button"
+                      className="cursor-pointer rounded-lg border border-brand-accent bg-transparent px-3 py-2 text-[13px] text-brand-accent"
+                      onClick={() => { setReviewPending(false); setHandoff('') }}
+                      disabled={sending}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
                 {handoff && <p role="status" className="m-0 text-[13px] leading-[1.5]">{handoff}</p>}
                 <a className="flex items-center gap-[7px] text-[13px] font-semibold text-brand-primary underline" href={schedulingUrl} target="_blank" rel="noreferrer">
                   <CalendarDays size={16} /> Schedule a conversation
@@ -325,7 +382,7 @@ export function ChatWidget({ trackEvent = noopTracker }: ChatWidgetProps) {
             )}
           </div>
           <div className="flex items-center gap-1.5 border-t border-[#d7dfe4] bg-[#f8fafc] px-4 py-[9px] text-[11px] text-brand-accent">
-            <ShieldCheck size={14} aria-hidden="true" /> Share only what you’re comfortable sharing.
+            <ShieldCheck size={14} aria-hidden="true" /> {intakeLocked ? 'Intake is currently closed — no personal information is being collected.' : 'Share only what you’re comfortable sharing.'}
           </div>
           <form className="flex items-end gap-2.5 border-t border-[#d7dfe4] p-3" onSubmit={submit}>
             <label className="sr-only" htmlFor="concierge-message">Your message</label>
