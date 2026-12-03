@@ -1,3 +1,13 @@
 node_modules/
 dist/
 *.tsbuildinfo
+
+# RATC-007: environment files carry OPENAI_API_KEY / CRM_WEBHOOK_SECRET and must
+# never be committed. The documented placeholder template is the exception.
+.env
+.env.*
+*.env.*
+*.local
+coverage/
+.vitest/
+!.env.example
